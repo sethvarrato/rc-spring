@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Compliant Spring Designer</title>
+  <meta name="description" content="Design and size 3D-printed compliant suspension springs for the Team 23 RC car bogie suspension.">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M4 26 L12 6 L20 26 L28 6' fill='none' stroke='%232f6fde' stroke-width='4' stroke-linejoin='round' stroke-linecap='round'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="src/css/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M4 26 L12 6 L20 26 L28 6" fill="none" stroke="currentColor" stroke-width="4" stroke-linejoin="round" stroke-linecap="round"/></svg>
+      <div>
+        <h1>Compliant Spring Designer</h1>
+        <p>3D-printed bogie suspension springs · Team 23 RC car</p>
+      </div>
+    </div>
+    <div class="actions">
+      <label class="seg" title="Display units">
+        <button type="button" data-units="mm" class="on">mm · N</button>
+        <button type="button" data-units="in">in · lbf</button>
+      </label>
+      <select id="preset" aria-label="Load preset">
+        <option value="">Presets…</option>
+        <option value="v1">V1 spring (as printed)</option>
+        <option value="v2start">Suggested V2 starting point</option>
+        <option value="meander">Meander starting point</option>
+        <option value="cad">Reset geometry to CAD</option>
+      </select>
+      <div class="menu">
+        <button type="button" id="exportBtn">Export ▾</button>
+        <div class="menu-list" id="exportMenu" hidden>
+          <button type="button" data-export="dxf">DXF profile (for CAD sketch)</button>
+          <button type="button" data-export="svg">SVG profile (1:1)</button>
+          <button type="button" data-export="json">Save design (.json)</button>
+          <button type="button" data-export="load">Load design (.json)…</button>
+          <button type="button" data-export="link">Copy share link</button>
+        </div>
+      </div>
+      <input type="file" id="loadFile" accept=".json,application/json" hidden>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside id="sidebar" class="sidebar" aria-label="Design inputs"></aside>
+
+    <main class="main">
+      <nav class="tabs" role="tablist">
+        <button role="tab" data-tab="design" class="on">Designer</button>
+        <button role="tab" data-tab="explore">Explorer</button>
+        <button role="tab" data-tab="calc">Hand calcs</button>
+        <button role="tab" data-tab="help">How it works</button>
+      </nav>
+
+      <section id="tab-design" class="tab on">
+        <div id="verdict" class="verdict"></div>
+        <div class="grid2">
+          <div class="card">
+            <div class="card-h">
+              <h2>Side view</h2>
+              <div class="posebtns" id="posebtns">
+                <button type="button" data-pose="droop">Droop</button>
+                <button type="button" data-pose="static" class="on">Static</button>
+                <button type="button" data-pose="cad">CAD pose</button>
+                <button type="button" data-pose="limit">Stress limit</button>
+                <button type="button" data-pose="bump">Bump</button>
+              </div>
+            </div>
+            <div id="sideview" class="sideview"></div>
+            <div class="poserow">
+              <input type="range" id="poseSlider" min="0" max="1000" value="0" aria-label="Wheel travel">
+              <div id="poseInfo" class="poseinfo"></div>
+            </div>
+            <div class="legend stresslegend"><span>Stress / allowable:</span><i class="sl"></i><span>0</span><span>0.5</span><span>1.0+</span></div>
+          </div>
+          <div class="card">
+            <h2>Key results</h2>
+            <div id="results" class="results"></div>
+          </div>
+        </div>
+        <div class="card">
+          <h2>Checks</h2>
+          <ul id="flags" class="flags"></ul>
+        </div>
+        <div class="charts">
+          <div class="card"><h3>Spring force vs compression</h3><div id="ch1"></div></div>
+          <div class="card"><h3>Wheel load vs wheel travel</h3><div id="ch2"></div></div>
+          <div class="card"><h3>Peak stress vs wheel travel</h3><div id="ch3"></div></div>
+          <div class="card"><h3>Motion ratio vs wheel travel</h3><div id="ch4"></div></div>
+        </div>
+      </section>
+
+      <section id="tab-explore" class="tab">
+        <div class="card">
+          <h2>Design explorer</h2>
+          <p class="muted">Tries several hundred shapes. For each one it sets the free pin distance so the heavier axle sits at the target ride height, then checks creep stress, travel before the stress limit, sag, and clearance at both the CAD pose and full bump. It uses the fast linear model and then re-checks the leaders with the full large-deflection solver. Material, car mass, geometry, bend radius (it uses at least 1.5 × thickness), eye size and width all come from the sidebar.</p>
+          <div class="exrow">
+            <fieldset id="families" class="families">
+              <legend>Shape families</legend>
+              <label><input type="checkbox" value="v" checked> V</label>
+              <label><input type="checkbox" value="zigzag" checked> Zig-zag</label>
+              <label><input type="checkbox" value="meander" checked> Meander</label>
+              <label><input type="checkbox" value="arc" checked> C-arc</label>
+              <label><input type="checkbox" value="diamond" checked> Diamond</label>
+            </fieldset>
+            <button type="button" id="runExplore" class="primary">Run explorer</button>
+            <progress id="exProgress" max="1" value="0" hidden></progress>
+          </div>
+          <div id="exSummary" class="muted"></div>
+          <div class="tablewrap"><table id="exTable" class="extable"></table></div>
+        </div>
+      </section>
+
+      <section id="tab-calc" class="tab">
+        <div class="card calc" id="calc"></div>
+      </section>
+
+      <section id="tab-help" class="tab">
+        <div class="card prose" id="help"></div>
+      </section>
+    </main>
+  </div>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <script type="module" src="src/js/app.js"></script>
+</body>
+</html>
