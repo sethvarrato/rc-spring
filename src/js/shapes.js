@@ -57,6 +57,7 @@ export const SHAPES = {
 };
 
 // V1 spring from Spring.pdf (inches converted to mm), sketch frame x right / y up.
+// Its R.063 bend is the inner radius (1.6 mm) on a 0.079 in (2 mm) beam.
 export const V1_POINTS = '0, 0\n60.5, -21\n25, -40';
 
 export function defaultShapeParams(type) {
@@ -158,8 +159,8 @@ export function filletPath(pts, R) {
   // shrink fillets that do not fit on their segments
   for (let i = 0; i < n - 1; i++) {
     const need = t[i] + t[i + 1];
-    if (need > segLen[i] * 0.999 && need > 0) {
-      const k = (segLen[i] * 0.999) / need;
+    if (need > segLen[i] && need > 0) {
+      const k = segLen[i] / need; // fillets meet exactly: no sliver of straight beam left
       t[i] *= k; t[i + 1] *= k;
     }
   }
@@ -181,11 +182,11 @@ export function filletPath(pts, R) {
     const sgn = Math.sign(turn[i]);
     const nl = { x: -d1.y, y: d1.x };
     const c = add(T1, mul(nl, r * sgn));
-    if (len(sub(T1, cur)) > 1e-9) prims.push({ type: 'line', p0: cur, p1: T1 });
+    if (len(sub(T1, cur)) > 1e-3) prims.push({ type: 'line', p0: cur, p1: T1 });
     prims.push({ type: 'arc', c, r, a0: Math.atan2(T1.y - c.y, T1.x - c.x), sweep: turn[i], p0: T1, p1: T2 });
     cur = T2;
   }
-  if (len(sub(pts[n - 1], cur)) > 1e-9) prims.push({ type: 'line', p0: cur, p1: pts[n - 1] });
+  if (len(sub(pts[n - 1], cur)) > 1e-3) prims.push({ type: 'line', p0: cur, p1: pts[n - 1] });
   return { prims, warnings };
 }
 
@@ -199,6 +200,11 @@ function arcPrims(Lc, s) {
   // travel clockwise (negative) passing over the apex
   while (sweep >= 0) sweep -= 2 * Math.PI;
   return [{ type: 'arc', c, r, a0, sweep, p0: { x: 0, y: 0 }, p1: { x: Lc, y: 0 } }];
+}
+
+export function centreRadius(spring) {
+  const R = Math.max(0, spring.R ?? 0);
+  return spring.Rref === 'center' ? R : R + spring.h / 2;
 }
 
 export function primLength(p) {
@@ -216,7 +222,9 @@ export function primPoint(p, f) {
 
 export function buildSpring(spring, { maxElem = 1.5 } = {}) {
   const sv = shapeVertices(spring);
-  const R = Math.max(0, spring.R);
+  // Bend radius: by default the INNER (concave) edge radius, as filleted in CAD.
+  // The beam is modelled on its centreline, so convert: R_centre = R_inner + h/2.
+  const R = centreRadius(spring);
   const warnings = [];
   const branches = sv.branches.map((pts) => {
     if (sv.arc) return { prims: arcPrims(sv.Lc, sv.arc.s) };
@@ -274,8 +282,9 @@ export function buildSpring(spring, { maxElem = 1.5 } = {}) {
   for (const b of branches) for (const p of b.prims) {
     if (p.type === 'arc') {
       const hh = thick(primPoint(p, 0.5).y);
-      if (p.r < hh / 2 + 1e-6) warnings.push(`Bend radius R${p.r.toFixed(2)} is smaller than half the thickness, so the inside of the bend would be a sharp notch`);
-      else if (p.r < hh) warnings.push(`Bend radius R${p.r.toFixed(2)} is less than the thickness (${hh.toFixed(2)} mm). The inside of the bend gets a high stress concentration (Winkler curved-beam theory).`);
+      const ri = p.r - hh / 2;
+      if (ri < 0.05) warnings.push(`A bend has an inner radius of ${ri.toFixed(2)} mm, which is a sharp notch. Increase the bend radius.`);
+      else if (ri < hh / 2) warnings.push(`A bend's inner radius R${ri.toFixed(2)} is less than half the thickness (${hh.toFixed(2)} mm), so the inside of the bend has a high stress concentration (Winkler curved-beam theory). Aim for inner R ≥ h.`);
     }
   }
 

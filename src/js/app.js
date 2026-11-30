@@ -7,6 +7,11 @@ import { curvedBeamFactors } from './fem.js';
 import { runExplorer } from './explorer.js';
 import { lineChart } from './plot.js';
 import { toDXF, toSVG, download } from './export.js';
+import { springSolid, meshStats, toBinarySTL } from './solid.js';
+import { calibrate, exampleReadings } from './calibrate.js';
+import { runMounts, DEFAULT_RANGES } from './mounts.js';
+import { createViewer, buildScene } from './viewer3d.js';
+import { toCSV, reportHTML } from './report.js';
 
 // ------------------------------------------------------------------ units
 const UNITS = {
@@ -39,9 +44,10 @@ const num = (v, c, dig) => (v == null || !Number.isFinite(v) ? '—' : toD(v, c)
 
 // ------------------------------------------------------------------ state
 const PRESETS = {
-  v1: { type: 'custom', customPoints: V1_POINTS, params: {}, R: 1.6, h: 2.0, hMin: 1.2, w: 10, taper: false, eyeOD: 4.5, hole: 1.6 },
-  v2start: { type: 'v', params: { Lc: 43.0, d: 30, a: 1.05 }, R: 3.6, h: 2.4, hMin: 1.2, w: 9.6, taper: false, eyeOD: 5, hole: 1.8 },
-  meander: { type: 'meander', params: { Lc: 41.74, n: 6, d: 7 }, R: 2.4, h: 1.6, hMin: 1.2, w: 9.6, taper: false, eyeOD: 5, hole: 1.8 },
+  // bend radii are INNER-edge radii (as filleted in CAD)
+  v1: { type: 'custom', customPoints: V1_POINTS, params: {}, Rref: 'inner', R: 1.6, h: 2.0, hMin: 1.2, w: 10, taper: false, eyeOD: 4.5, hole: 1.6 },
+  v2start: { type: 'v', params: { Lc: 43.0, d: 30, a: 1.05 }, Rref: 'inner', R: 2.4, h: 2.4, hMin: 1.2, w: 9.6, taper: false, eyeOD: 5, hole: 1.2 },
+  meander: { type: 'meander', params: { Lc: 41.74, n: 6, d: 7 }, Rref: 'inner', R: 1.6, h: 1.6, hMin: 1.2, w: 9.6, taper: false, eyeOD: 5, hole: 1.2 },
 };
 
 function defaultDesign() {
@@ -52,6 +58,8 @@ function defaultDesign() {
     materialName: 'PLA',
     material: { ...MATERIALS.PLA },
     orientation: 'flat',
+    calib: { mode: 'tension', text: '', hangerG: 0, breakG: null },
+    mountRanges: structuredClone(DEFAULT_RANGES),
   };
 }
 
@@ -79,8 +87,14 @@ function mergeDesign(d) {
     ...base, ...o,
     car: { ...base.car, ...o.car },
     susp: { ...base.susp, ...o.susp, A0: { ...base.susp.A0, ...o.susp?.A0 }, C: { ...base.susp.C, ...o.susp?.C }, W: { ...base.susp.W, ...o.susp?.W }, bumpPt: { ...base.susp.bumpPt, ...o.susp?.bumpPt } },
-    spring: { ...base.spring, ...o.spring, params: { ...(o.spring?.params ?? base.spring.params) } },
+    spring: {
+      ...base.spring, ...o.spring, params: { ...(o.spring?.params ?? base.spring.params) },
+      // designs saved before the inner-radius convention stored the centreline radius
+      Rref: o.spring?.Rref ?? (o.spring ? 'center' : base.spring.Rref),
+    },
     material: { ...base.material, ...o.material },
+    calib: { ...base.calib, ...o.calib },
+    mountRanges: { ...base.mountRanges, ...o.mountRanges },
   };
 }
 
@@ -106,7 +120,7 @@ function h(tag, attrs = {}, ...kids) {
 
 function numField({ label, get, set, cat = 'none', min, max, step, slider = false, blank = false, title, onChange }) {
   const id = 'f' + Math.random().toString(36).slice(2, 8);
-  const disp = () => { const v = get(); return v == null || !Number.isFinite(v) ? '' : +toD(v, cat).toFixed(6); };
+  const disp = () => { const v = get(); return v == null || !Number.isFinite(v) ? '' : +toD(v, cat).toFixed(Math.max(2, UNITS[cat][units][2] + 1)); };
   const dmin = min != null ? toD(min, cat) : undefined, dmax = max != null ? toD(max, cat) : undefined;
   const dstep = step != null ? (UNITS[cat][units][0] === 1 ? step : +(step * UNITS[cat][units][0]).toPrecision(2)) : 'any';
   const inp = h('input', { type: 'number', id, value: disp(), min: dmin, max: dmax, step: dstep, placeholder: blank ? 'none' : '' });
@@ -149,7 +163,7 @@ function section(title, open, ...kids) {
   return h('details', { class: 'sec', open }, h('summary', {}, title), h('div', { class: 'body' }, ...kids));
 }
 
-const openState = { car: true, spring: true, mat: true, geo: false };
+const openState = { car: true, spring: true, mat: false, geo: false, pins: false };
 
 function buildSidebar() {
   const D = design, sp = D.spring, S = D.susp;
@@ -158,7 +172,7 @@ function buildSidebar() {
 
   // car
   const car = section('Car & targets', openState.car,
-    numField({ label: 'Total car mass (weigh it)', cat: 'mass', get: () => D.car.mass_g, set: (v) => (D.car.mass_g = v), min: 50, max: 2000, step: 5 }),
+    numField({ label: 'Total car mass (set it once weighed)', cat: 'mass', get: () => D.car.mass_g, set: (v) => (D.car.mass_g = v), min: 100, max: 1500, step: 5, slider: true, title: 'Weigh the complete car: battery, motors, board, chassis, bogies, wheels and shell.' }),
     numField({ label: 'Weight on front axle', cat: 'pct', get: () => D.car.frontPct, set: (v) => (D.car.frontPct = v), min: 20, max: 80, step: 1, slider: true }),
     numField({ label: 'Target sag', cat: 'pct', get: () => D.car.sagTarget, set: (v) => (D.car.sagTarget = v), min: 5, max: 70, step: 1 }),
     numField({ label: 'Target ride vs CAD pose (+ = lower)', cat: 'len', get: () => D.car.targetRide, set: (v) => (D.car.targetRide = v), min: -15, max: 15, step: 0.5, title: 'How far the wheel should sit up into the arch at static, compared with the CAD model. 0 means the car sits exactly as modelled.' }),
@@ -190,10 +204,15 @@ function buildSidebar() {
     numField({ label: 'Beam thickness h (in plane)', cat: 'len', get: () => sp.h, set: (v) => (sp.h = v), min: 0.6, max: 5, step: 0.1, slider: true }),
     chk('Taper toward the pins for even stress (h ∝ √offset)', () => sp.taper, (v) => { sp.taper = v; buildSidebar(); }),
     sp.taper ? numField({ label: 'Minimum thickness', cat: 'len', get: () => sp.hMin, set: (v) => (sp.hMin = v), min: 0.6, max: 4, step: 0.1 }) : null,
-    numField({ label: 'Bend radius (centreline)', cat: 'len', get: () => sp.R, set: (v) => (sp.R = v), min: 0, max: 15, step: 0.1, slider: true }),
+    numField({ label: `Bend radius (${sp.Rref === 'center' ? 'centreline' : 'inner edge'})`, cat: 'len', get: () => sp.R, set: (v) => (sp.R = v), min: 0, max: 15, step: 0.1, slider: true }),
+    selField('Bend radius is measured at', [['inner', 'Inner edge (as filleted in CAD)'], ['center', 'Centreline of the beam']], () => sp.Rref ?? 'inner', (v) => {
+      if (v === sp.Rref) return;
+      sp.R = +(v === 'center' ? sp.R + sp.h / 2 : Math.max(0, sp.R - sp.h / 2)).toFixed(2); // keep the same geometry
+      sp.Rref = v; buildSidebar(); schedule();
+    }),
     numField({ label: 'Width (out of plane, = print height)', cat: 'len', get: () => sp.w, set: (v) => (sp.w = v), min: 2, max: 20, step: 0.1 }),
     numField({ label: 'Eye outer diameter', cat: 'len', get: () => sp.eyeOD, set: (v) => (sp.eyeOD = v), min: 2, max: 10, step: 0.1 }),
-    numField({ label: 'Eye hole diameter', cat: 'len', get: () => sp.hole, set: (v) => (sp.hole = v), min: 0.5, max: 6, step: 0.05 }),
+    numField({ label: 'Eye hole diameter (pin + ~0.3)', cat: 'len', get: () => sp.hole, set: (v) => (sp.hole = v), min: 0.5, max: 6, step: 0.05 }),
     chk('Flip: bulge toward the wheel instead of the hinge', () => S.flip, (v) => (S.flip = v)),
     h('div', { class: 'btnrow' }, fitBtn),
   );
@@ -219,8 +238,8 @@ function buildSidebar() {
   matSec.addEventListener('toggle', remember('mat'));
 
   // geometry
-  const geo = section('Mounting geometry (from CAD)', openState.geo,
-    h('p', { class: 'note' }, 'Side view in the spring plane. Origin is the bogie hinge pin, x points toward the wheel, z points up. Defaults are measured from RC_Assembly.obj; the rear bogie is an exact mirror.'),
+  const geo = section('Mounting geometry & tabs', openState.geo,
+    h('p', { class: 'note' }, 'Side view in the spring plane. Origin is the bogie hinge pin, x points toward the wheel, z points up. Defaults are measured from RC_Assembly.obj; the rear bogie is an exact mirror. Tip: drag the pins in the side view to move the tabs, or use the Mount optimizer tab.'),
     numField({ label: 'Bogie spring pin x', cat: 'len', get: () => S.A0.x, set: (v) => (S.A0.x = v) }),
     numField({ label: 'Bogie spring pin z', cat: 'len', get: () => S.A0.z, set: (v) => (S.A0.z = v) }),
     numField({ label: 'Chassis spring pin x', cat: 'len', get: () => S.C.x, set: (v) => (S.C.x = v) }),
@@ -233,11 +252,23 @@ function buildSidebar() {
     numField({ label: 'Bump stop: max wheel travel up (optional)', cat: 'len', get: () => S.bumpOverride, set: (v) => (S.bumpOverride = v), blank: true, min: 0 }),
     numField({ label: 'Droop stop: max wheel travel down (optional)', cat: 'len', get: () => S.droopStop, set: (v) => (S.droopStop = v), blank: true, min: 0 }),
     numField({ label: 'Clevis slot width', cat: 'len', get: () => S.clevisGap, set: (v) => (S.clevisGap = v), step: 0.1 }),
-    numField({ label: 'Pin diameter', cat: 'len', get: () => S.pinDia, set: (v) => (S.pinDia = v), step: 0.05 }),
+    h('div', { class: 'btnrow' }, h('button', { type: 'button', class: 'ghost', onclick: () => {
+      S.A0 = { ...DEFAULT_SUSPENSION.A0 }; S.C = { ...DEFAULT_SUSPENSION.C }; buildSidebar(); schedule(0);
+    } }, 'Reset tabs to CAD')),
   );
   geo.addEventListener('toggle', remember('geo'));
 
-  sidebar.append(car, springSec, matSec, geo);
+  // pins
+  const pins = section('Pins (paper clips)', openState.pins,
+    numField({ label: 'Paper-clip wire diameter (measure it)', cat: 'len', get: () => S.pinDia, set: (v) => (S.pinDia = v), min: 0.5, max: 3, step: 0.05, title: 'Standard clips ≈ 0.8–0.9 mm, jumbo ≈ 1.2 mm' }),
+    numField({ label: 'Wire yield strength', cat: 'stress', get: () => S.pinYield, set: (v) => (S.pinYield = v), min: 100, max: 2000, step: 10 }),
+    numField({ label: 'Clevis tab thickness', cat: 'len', get: () => S.tabThick, set: (v) => (S.tabThick = v), min: 1, max: 15, step: 0.5 }),
+    numField({ label: 'Hole in the printed tabs', cat: 'len', get: () => S.tabHole, set: (v) => (S.tabHole = v), min: 0.5, max: 4, step: 0.05 }),
+    h('p', { class: 'note' }, 'The pin is checked as a simply supported beam across the clevis, with the spring eye load spread over the spring width.'),
+  );
+  pins.addEventListener('toggle', remember('pins'));
+
+  sidebar.append(car, springSec, matSec, geo, pins);
 }
 
 function doFit() {
@@ -335,15 +366,23 @@ function renderResults() {
   if (sd) {
     row(`Static: tension / compression (creep limit ${num(a.sustain, 'stress')})`, `${num(sd.sMaxT, 'stress')} / ${num(sd.sMaxC, 'stress')} ${uL('stress')}`, cls(sd.sMaxT <= a.sustain && -sd.sMaxC <= 1.2 * a.sustain, sd.sMaxT <= 1.2 * a.sustain));
   }
-  row(`Full bump: tension / compression (limit ${num(a.peak, 'stress')})`, `${num(r.bump.sMaxT, 'stress')} / ${num(r.bump.sMaxC, 'stress')} ${uL('stress')}`, cls(r.bump.sMaxT <= a.peak && -r.bump.sMaxC <= a.peakComp, r.bump.sMaxT <= 1.2 * a.peak));
-  row('Wheel travel (from CAD) where stress hits the limit', r.stressLimit ? fmt(r.stressLimit.zW, 'len', 1) : 'not reached', r.stressLimit ? 'warn' : 'good');
-  row('Highest-stress location at bump', locText(r.bump));
+  const u = r.usable;
+  row(`At ${r.needsStop ? 'bump stop' : 'full bump'}: tension / compression (limit ${num(a.peak, 'stress')})`, `${num(u.sMaxT, 'stress')} / ${num(u.sMaxC, 'stress')} ${uL('stress')}`, cls(u.sMaxT <= a.peak * 1.001 && -u.sMaxC <= a.peakComp * 1.001, u.sMaxT <= 1.2 * a.peak));
+  row('Bump stop needed', r.needsStop ? `yes, wheel ${fmt(r.zUsable, 'len', 1)} above CAD pose` : 'no (geometry limits travel)', r.needsStop ? 'warn' : 'good');
+  row('Highest-stress location', locText(u));
+  hdr(`Pins (paper clip ⌀${num(design.susp.pinDia, 'len')} ${uL('len')})`);
+  if (r.pin) {
+    row('Max spring force on the pin', fmt(r.pin.Fmax, 'force'));
+    row(`Pin bending stress (yield ${num(design.susp.pinYield, 'stress')})`, `${fmt(r.pin.sigma, 'stress', units === 'mm' ? 0 : 0)} · SF ${r.pin.sf.toFixed(2)}`, cls(r.pin.sf >= 1.5, r.pin.sf >= 1));
+    row('Bearing on the spring eye / tabs', `${num(r.pin.bearingEye, 'stress')} / ${num(r.pin.bearingTab, 'stress')} ${uL('stress')}`);
+    row('Clearance: eye hole / tab hole', `${num(r.pin.slopEye, 'len')} / ${num(r.pin.slopTab, 'len')} ${uL('len')}`, cls(r.pin.slopEye >= 0.1 && r.pin.slopEye <= 0.6 && r.pin.slopTab <= 0.6, r.pin.slopEye >= 0.1));
+  }
   hdr('Print & fit');
   const massG = (r.built.volume / 1000) * design.material.rho;
   row('Mass per spring / set of 4', `${fmt(massG, 'mass', units === 'mm' ? 2 : 3)} / ${fmt(4 * massG, 'mass', units === 'mm' ? 1 : 2)}`);
   row('Beam path length', fmt(r.built.pathLen, 'len', 1));
   row('Width / thickness', (design.spring.w / design.spring.h).toFixed(1), cls(design.spring.w / design.spring.h >= 3, design.spring.w / design.spring.h >= 2));
-  row('Clearance at static / bump', `${num(r.clearStatic?.gap, 'len', 1)} / ${num(r.clearBump?.gap, 'len', 1)} ${uL('len')}`, cls((r.clearBump?.gap ?? 0) >= 1, (r.clearBump?.gap ?? 0) >= 0));
+  row(`Clearance at static / ${r.needsStop ? 'bump stop' : 'full bump'}`, `${num(r.clearStatic?.gap, 'len', 1)} / ${num(r.clearBump?.gap, 'len', 1)} ${uL('len')}`, cls((r.clearBump?.gap ?? 0) >= 1, (r.clearBump?.gap ?? 0) >= 0));
   $('#results').innerHTML = rows.join('');
 }
 
@@ -372,7 +411,7 @@ function poseDelta() {
     case 'droop': return r.dMin;
     case 'static': return r.staticDesign?.delta ?? r.dMin;
     case 'cad': return Math.max(r.dMin, Math.min(dReach, r.deltaCad));
-    case 'limit': return r.stressLimit?.delta ?? dReach;
+    case 'stop': return r.dUsable;
     case 'bump': return dReach;
     default: return r.dMin + pose.frac * (dReach - r.dMin);
   }
@@ -383,8 +422,9 @@ function renderPose() {
   const delta = poseDelta();
   const span = r.bump.delta - r.dMin || 1;
   $('#poseSlider').value = String(Math.round(((delta - r.dMin) / span) * 1000));
-  document.querySelectorAll('#posebtns button').forEach((b) => b.classList.toggle('on', b.dataset.pose === pose.mode));
+  document.querySelectorAll('[data-pose]').forEach((b) => b.classList.toggle('on', b.dataset.pose === pose.mode));
   drawSideView(delta);
+  if (view3d.active) render3D();
 }
 
 function stressRatioAt(delta) {
@@ -411,10 +451,10 @@ function stressColor(t) {
   return `rgb(${lerp(a[0], b[0], u)},${lerp(a[1], b[1], u)},${lerp(a[2], b[2], u)})`;
 }
 
-function drawSideView(delta) {
+function sideViewSVG(delta, { forPrint = false } = {}) {
   const r = res, S = design.susp, sp = design.spring;
   const sh = assemblyShape(design, r, delta);
-  if (!sh) { $('#sideview').innerHTML = ''; return; }
+  if (!sh) return '';
   const th = sh.theta;
   const X = (p) => (-p.x).toFixed(2), Y = (p) => (-p.z).toFixed(2);
   const pts = (arr) => arr.map((p) => `${X(p)},${Y(p)}`).join(' ');
@@ -434,6 +474,11 @@ function drawSideView(delta) {
   parts.push(bog(S.W.x - 3, S.W.x + 3, -5, S.W.z + 5));
   const Wp = rot(S.W, th);
   parts.push(`<circle class="sv-wheel" cx="${X(Wp)}" cy="${Y(Wp)}" r="22.9"/>`);
+  // original CAD pin positions, for reference when tabs are moved
+  const D0 = DEFAULT_SUSPENSION;
+  for (const p of [D0.C, rot(D0.A0, th)]) {
+    parts.push(`<path class="sv-cadpin" d="M${(-p.x - 1.4).toFixed(2)},${(-p.z).toFixed(2)}h2.8M${(-p.x).toFixed(2)},${(-p.z - 1.4).toFixed(2)}v2.8"/>`);
+  }
   // spring, coloured by stress
   const { ratio } = stressRatioAt(delta);
   const elems = r.built.mesh.elems;
@@ -447,20 +492,65 @@ function drawSideView(delta) {
       parts.push(`<line x1="${X(a)}" y1="${Y(a)}" x2="${X(b)}" y2="${Y(b)}" stroke="${stressColor(ratio[ei])}" stroke-width="${elems[ei].h.toFixed(2)}" stroke-linecap="round"/>`);
     });
   }
-  for (const p of [S.C, sh.A]) {
+  for (const [p, which] of [[S.C, 'C'], [sh.A, 'A']]) {
     parts.push(`<circle class="sv-eye" cx="${X(p)}" cy="${Y(p)}" r="${sp.eyeOD / 2}"/>`);
     parts.push(`<circle class="sv-pin" cx="${X(p)}" cy="${Y(p)}" r="${S.pinDia / 2}"/>`);
+    if (!forPrint) parts.push(`<circle class="sv-drag" data-pin="${which}" cx="${X(p)}" cy="${Y(p)}" r="${sp.eyeOD / 2 + 2}"><title>Drag to move the ${which === 'C' ? 'chassis' : 'bogie'} tab</title></circle>`);
   }
   parts.push(`<circle class="sv-pin" cx="0" cy="0" r="${S.pinDia / 2 + 0.4}"/>`);
   parts.push(`<text class="sv-label" x="1.5" y="9">hinge</text>`);
   parts.push(`<text class="sv-label" x="${-S.C.x + 6}" y="${-S.deckZ - 6.5}">chassis deck</text>`);
   parts.push(`<text class="sv-label" x="${X(Wp) - 4}" y="${-Wp.z - 24.5}">wheel</text>`);
   const vb = '-112 -58 128 90';
-  $('#sideview').innerHTML = `<svg viewBox="${vb}" role="img" aria-label="Side view of bogie, chassis and spring">${parts.join('')}</svg>`;
-  // pose info
+  return `<svg viewBox="${vb}" role="img" aria-label="Side view of bogie, chassis and spring">${parts.join('')}</svg>`;
+}
+
+function drawSideView(delta) {
+  const r = res;
+  $('#sideview').innerHTML = sideViewSVG(delta);
+  const sh = assemblyShape(design, r, delta);
+  if (!sh) return;
+  sideTheta = sh.theta;
   const p = r.poseAt(delta);
-  const kin = r.kin;
-  $('#poseInfo').textContent = `Wheel ${fmt(p.zW, 'len', 1)} from CAD · bogie ${(th * 180 / Math.PI).toFixed(1)}° · compression ${fmt(delta, 'len', 1)} · spring ${fmt(p.F, 'force')} · wheel load ${fmt(p.Fw, 'force')} · σ ${num(p.sMaxT, 'stress')}/${num(p.sMaxC, 'stress')} ${uL('stress')} · MR ${kin.motionRatio(th).toFixed(3)}`;
+  $('#poseInfo').textContent = `Wheel ${fmt(p.zW, 'len', 1)} from CAD · bogie ${(sh.theta * 180 / Math.PI).toFixed(1)}° · compression ${fmt(delta, 'len', 1)} · spring ${fmt(p.F, 'force')} · wheel load ${fmt(p.Fw, 'force')} · σ ${num(p.sMaxT, 'stress')}/${num(p.sMaxC, 'stress')} ${uL('stress')} · MR ${r.kin.motionRatio(sh.theta).toFixed(3)}`;
+}
+
+// drag the spring pins (= move the tabs) in the side view
+let sideTheta = 0;
+let pinDrag = null;
+function wirePinDrag() {
+  const host = $('#sideview');
+  const toWorld = (e) => {
+    const svg = host.querySelector('svg');
+    const pt = svg.createSVGPoint();
+    pt.x = e.clientX; pt.y = e.clientY;
+    const q = pt.matrixTransform(svg.getScreenCTM().inverse());
+    return { x: -q.x, z: -q.y };
+  };
+  host.addEventListener('pointerdown', (e) => {
+    const t = e.target.closest('[data-pin]');
+    if (!t || !res || res.error) return;
+    e.preventDefault();
+    pinDrag = { which: t.dataset.pin, theta: sideTheta };
+    host.classList.add('dragging');
+  });
+  window.addEventListener('pointermove', (e) => {
+    if (!pinDrag) return;
+    const w = toWorld(e);
+    const snap = (v) => Math.round(v * 2) / 2;
+    if (pinDrag.which === 'C') design.susp.C = { x: snap(w.x), z: snap(Math.min(w.z, design.susp.deckZ - 3)) };
+    else { const b = rot(w, -pinDrag.theta); design.susp.A0 = { x: snap(b.x), z: snap(Math.max(b.z, design.susp.bogieTopZ + 3)) }; }
+    const S = design.susp;
+    $('#poseInfo').textContent = `Chassis pin (${S.C.x}, ${S.C.z}) · bogie pin (${S.A0.x}, ${S.A0.z}) mm — release to keep`;
+    schedule(90);
+  });
+  window.addEventListener('pointerup', () => {
+    if (!pinDrag) return;
+    pinDrag = null;
+    host.classList.remove('dragging');
+    buildSidebar();
+    schedule(0);
+  });
 }
 
 // ---------- charts
@@ -603,16 +693,23 @@ ${vBlock}
 <div class="eq">M_max = F·y_max,  y_max = ${yMax.toFixed(2)} mm, section modulus Z = w·h²/6 = ${Z.toFixed(2)} mm³
 σ per newton = y_max/Z = ${sigPerN.toFixed(3)} MPa/N   (FE: +${r.lin.sMaxT.toFixed(3)} / ${r.lin.sMaxC.toFixed(3)} MPa/N)
 At static: σ ≈ ${Fs.toFixed(2)} × ${sigPerN.toFixed(3)} = ${(Fs * sigPerN).toFixed(1)} MPa   vs creep allowable ${a.sustain.toFixed(1)} MPa
-Tightest bend R = ${Number.isFinite(minR) ? minR.toFixed(2) : '—'} mm, h = ${sp.h} mm → R/c = ${Number.isFinite(minR) ? (minR / (sp.h / 2)).toFixed(2) : '—'}
+Tightest bend: centreline R = ${Number.isFinite(minR) ? minR.toFixed(2) : '—'} mm (inner edge R = ${Number.isFinite(minR) ? (minR - sp.h / 2).toFixed(2) : '—'} mm), h = ${sp.h} mm → R/c = ${Number.isFinite(minR) ? (minR / (sp.h / 2)).toFixed(2) : '—'}
 Winkler curved-beam factors: inside Kᵢ = ${Number.isFinite(kf.ki) ? kf.ki.toFixed(2) : '∞ (R < h/2)'}, outside Kₒ = ${kf.ko.toFixed(2)}</div>
-<p>When the spring is compressed (pins pushed together), every bend closes: the outside of the bend is in tension and the inside in compression, and the inside stress is raised by Kᵢ. This is why a bend radius smaller than the thickness cracks: V1 had R≈1.6 mm on a 2 mm beam. In PLA, cracks start on the tension (outside) face.</p></div>
+<p>When the spring is compressed (pins pushed together), every bend closes: the outside of the bend is in tension and the inside in compression, and the inside stress is raised by Kᵢ. This is why V1 cracked: its R.063 (1.6 mm) inner radius on a 2 mm beam gives Kᵢ ≈ 1.3, on top of a bend that was already overstressed. In PLA, cracks start on the tension (outside) face. Aim for an inner radius of at least the thickness.</p></div>
 <div class="step"><h2>8 · Wheel rate and ride frequency</h2>
 <div class="eq">k_wheel = k·MR² = ${r.lin.k.toFixed(3)} × ${MR.toFixed(3)}² = ${kw.toFixed(4)} N/mm
 f = (1/2π)·√(k_wheel / m_corner) = (1/2π)·√(${(kw * 1000).toFixed(1)} N/m / ${(L.design / G).toFixed(4)} kg) = ${fn.toFixed(1)} Hz</div>
 <p>Static sag at the wheel ≈ W/k_wheel = ${(L.design / kw).toFixed(1)} mm (linear). Most RC cars ride at about 2–5 Hz. A higher number means a stiffer ride.</p></div>
 <div class="step"><h2>9 · Allowable stresses used</h2>
 <div class="eq">${M.label}, printed ${D.orientation === 'flat' ? 'flat (stress runs along the perimeters)' : 'on edge (stress crosses layer lines)'}: σ_ref = ${a.sRef} MPa
-creep / static = ${(M.fSustain * 100).toFixed(0)}% → ${a.sustain.toFixed(1)} MPa     peak / bump = ${(M.fPeak * 100).toFixed(0)}% → ${a.peak.toFixed(1)} MPa (compression ×1.2)</div></div>`;
+creep / static = ${(M.fSustain * 100).toFixed(0)}% → ${a.sustain.toFixed(1)} MPa     peak / bump = ${(M.fPeak * 100).toFixed(0)}% → ${a.peak.toFixed(1)} MPa (compression ×1.2)</div></div>
+${r.pin ? `<div class="step"><h2>10 · Paper-clip pin bending</h2>
+<div class="eq">Span between tab centres  L = clevis gap + tab thickness = ${D.susp.clevisGap} + ${D.susp.tabThick} = ${r.pin.span.toFixed(1)} mm
+Load F = ${r.pin.Fmax.toFixed(2)} N (largest spring force up to the bump stop), spread over the eye width b = ${Math.min(sp.w, D.susp.clevisGap)} mm
+M = F/4 · (L − b/2) = ${r.pin.M.toFixed(2)} N·mm
+σ = 32·M / (π·d³) = 32 × ${r.pin.M.toFixed(2)} / (π × ${D.susp.pinDia}³) = ${r.pin.sigma.toFixed(0)} MPa   vs yield ≈ ${D.susp.pinYield} MPa → SF ${r.pin.sf.toFixed(2)}
+Bearing on the spring eye  F/(d·w) = ${r.pin.bearingEye.toFixed(2)} MPa    on the two tabs  F/(2·d·t) = ${r.pin.bearingTab.toFixed(2)} MPa</div>
+<p>A thin wire pin is weak in bending: the stress goes with 1/d³, so a 1.2 mm jumbo clip is about 2.4× stronger than a 0.9 mm one. Two wires side by side double the strength. A bent pin is not dangerous, but the spring then sits crooked in the clevis.</p></div>` : ''}`;
 }
 
 // ------------------------------------------------------------------ explorer
@@ -687,38 +784,209 @@ function loadCandidate(i) {
   toast('Loaded candidate #' + (i + 1));
 }
 
+
+// ------------------------------------------------------------------ mount optimizer
+let mountResults = null;
+function renderMountsForm() {
+  const R = design.mountRanges;
+  const rows = [['Cx', 'Chassis pin x'], ['Cz', 'Chassis pin z'], ['Ax', 'Bogie pin x'], ['Az', 'Bogie pin z']];
+  $('#mountForm').innerHTML = `<table class="rangetable"><thead><tr><th class="l">Search range (${uL('len')})</th><th>from</th><th>to</th><th>step</th></tr></thead><tbody>${rows.map(([k, l]) =>
+    `<tr><td class="l">${l}</td>${[0, 1, 2].map((i) => `<td><input type="number" step="any" data-range="${k}" data-i="${i}" value="${+toD(R[k][i], 'len').toFixed(3)}"></td>`).join('')}</tr>`).join('')}</tbody></table>`;
+}
+
+function mountSketch(g) {
+  const S = design.susp, D0 = DEFAULT_SUSPENSION;
+  const X = (x) => (-x).toFixed(1), Y = (z) => (-z).toFixed(1);
+  return `<svg class="msk" viewBox="-95 -50 106 62" aria-hidden="true">
+<line x1="${X(-5)}" y1="${Y(0)}" x2="${X(87)}" y2="${Y(0)}" class="msk-b"/><line x1="${X(-8)}" y1="${Y(S.deckZ)}" x2="${X(90)}" y2="${Y(S.deckZ)}" class="msk-c"/>
+<circle cx="0" cy="0" r="1.6" class="msk-h"/>
+<path d="M${X(D0.C.x) - 2},${Y(D0.C.z)}h4M${X(D0.C.x)},${Y(D0.C.z) - 2}v4M${X(D0.A0.x) - 2},${Y(D0.A0.z)}h4M${X(D0.A0.x)},${Y(D0.A0.z) - 2}v4" class="msk-o"/>
+<line x1="${X(g.C.x)}" y1="${Y(g.C.z)}" x2="${X(g.A0.x)}" y2="${Y(g.A0.z)}" class="msk-s"/>
+<circle cx="${X(g.C.x)}" cy="${Y(g.C.z)}" r="2.2" class="msk-p"/><circle cx="${X(g.A0.x)}" cy="${Y(g.A0.z)}" r="2.2" class="msk-p"/></svg>`;
+}
+
+async function doMounts() {
+  const btn = $('#runMounts'), pr = $('#mProgress');
+  btn.disabled = true; pr.hidden = false; pr.value = 0;
+  try {
+    mountResults = await runMounts(structuredClone(design), design.mountRanges, { onProgress: (f) => { pr.value = f; } });
+    renderMounts();
+  } catch (e) { console.error(e); toast('Mount search failed: ' + e.message); }
+  btn.disabled = false; pr.hidden = true;
+}
+
+function renderMounts() {
+  const out = mountResults;
+  if (!out) return;
+  const rows = [...(out.current ? [out.current] : []), ...out.leaders];
+  $('#mSummary').textContent = `${out.count} tab positions tried, ${out.feasible} feasible (room for a spring, tabs clear each other through the travel, spring compresses on bump). The ${out.leaders.length} best were each given a spring from a quick explorer run and re-checked with the full solver.`;
+  const head = `<tr><th class="l">#</th><th class="l">Layout</th><th>Chassis pin</th><th>Bogie pin</th><th>Pin dist.</th><th>MR</th><th>Over-centre</th><th>Capacity (ideal)</th><th class="l">Best spring</th><th>Sag</th><th>Usable bump</th><th>Capacity</th><th class="l">Issues</th><th></th></tr>`;
+  const body = rows.map((g, i) => {
+    const nl = g.best?.nl;
+    const use = nl && Number.isFinite(nl.zLim) ? nl.zLim - (nl.ride ?? 0) : NaN;
+    return `<tr class="${g.isCurrent ? 'current' : ''}"><td class="l">${g.isCurrent ? 'now' : i + (out.current ? 0 : 1)}</td><td class="l">${mountSketch(g)}</td>
+<td>${num(g.C.x, 'len', 1)}, ${num(g.C.z, 'len', 1)}</td><td>${num(g.A0.x, 'len', 1)}, ${num(g.A0.z, 'len', 1)}</td><td>${num(g.Lcad, 'len', 1)}</td>
+<td>${g.mr.toFixed(2)}</td><td>${num(g.toggle, 'len', 1)}</td><td class="${cls(g.cap >= 3, g.cap >= 2)}">${g.cap.toFixed(1)}×</td>
+<td class="l">${g.spring ? `<span class="spr">${thumb(g.spring)}<span>${describe(g.spring)} · h ${num(g.spring.h, 'len', 1)}</span></span>` : '—'}</td>
+<td>${nl?.sag != null ? (nl.sag * 100).toFixed(0) + '%' : ''}</td><td>${num(use, 'len', 1)}</td>
+<td class="${cls((nl?.capacity ?? 0) >= 3, (nl?.capacity ?? 0) >= 2)}">${nl?.capacity ? nl.capacity.toFixed(1) + '×' : ''}</td>
+<td class="l ${nl ? (nl.nBad ? 'bad' : nl.flags?.length ? 'warn' : 'good') : ''}" title="${nl?.flags ? escapeHtml(nl.flags.join('\n')) : ''}">${nl ? (nl.nBad ? nl.nBad + ' problem(s)' : nl.flags?.length ? nl.flags.length + ' warning(s)' : 'ok') : ''}</td>
+<td>${g.isCurrent ? '' : `<button type="button" data-apply="${i - (out.current ? 1 : 0)}">Apply</button>`}</td></tr>`;
+  }).join('');
+  $('#mTable').innerHTML = `<thead>${head}</thead><tbody>${body}</tbody>`;
+}
+
+function applyMount(i) {
+  const g = mountResults.leaders[i];
+  design.susp.C = { ...g.C }; design.susp.A0 = { ...g.A0 };
+  if (g.spring) design.spring = { ...design.spring, ...structuredClone(g.spring) };
+  buildSidebar(); setTab('design'); pose.mode = 'static'; schedule(0);
+  toast(`Tabs moved: chassis pin (${g.C.x}, ${g.C.z}), bogie pin (${g.A0.x}, ${g.A0.z}) mm`);
+}
+
+// ------------------------------------------------------------------ calibration
+let calibResult = null;
+function renderCalibForm() {
+  const c = design.calib;
+  $('#calMode').value = c.mode;
+  $('#calHanger').value = c.hangerG ?? 0;
+  $('#calBreak').value = c.breakG ?? '';
+  if ($('#calRows').value !== c.text) $('#calRows').value = c.text || '';
+}
+
+function doCalibrate() {
+  const c = design.calib;
+  try {
+    calibResult = calibrate(design, c);
+    renderCalib();
+  } catch (e) { calibResult = null; $('#calOut').innerHTML = `<p class="bad">${escapeHtml(e.message)}</p>`; $('#calChart').innerHTML = ''; }
+}
+
+function renderCalib() {
+  const r = calibResult;
+  if (!r) return;
+  const C = COLORS();
+  const st = r.strength;
+  $('#calOut').innerHTML = `<div class="results">
+<div class="k">Fitted elastic modulus E</div><div class="v">${fmt(r.E, 'mod')} <span class="muted">(was ${fmt(r.E0, 'mod')}, ×${r.alpha.toFixed(2)})</span></div>
+<div class="k">Fit quality R² / RMS error</div><div class="v ${cls(r.r2 >= 0.97, r.r2 >= 0.9)}">${r.r2.toFixed(3)} / ${fmt(r.rms, 'len', 3)}</div>
+<div class="k">Measured stiffness (secant)</div><div class="v">${fmt(r.kMeas, 'k')}</div>
+<div class="k">Model stiffness after fit (linear)</div><div class="v">${fmt(r.kModel, 'k')}</div>
+${st ? (st.error ? `<div class="k">Strength from the break load</div><div class="v warn">${escapeHtml(st.error)}</div>` : `<div class="k">Peak tensile stress at the break load (${fmt(st.F, 'force')})</div><div class="v">${fmt(st.sigma, 'stress')}</div>`) : ''}
+</div>
+<p class="note">${r.r2 < 0.9 ? 'The fit is poor: check that the spring in the Designer matches the printed one (shape, free length, thickness, bend radius), and that the readings are consistent. ' : ''}A ratio far from 1 is normal for printed parts: under-extrusion, wall count and layer bonding all change the effective modulus.</p>
+<div class="btnrow"><button type="button" id="calApply">Use these values (Custom material)</button></div>`;
+  // chart: load above the first reading vs displacement from it
+  const d0 = r.d0;
+  const curveCal = r.curve.filter((p) => p.F >= r.Fref).map((p) => ({ x: p.delta - d0, y: p.F - r.Fref }));
+  const d0o = (() => { const c = r.curve; for (let i = 1; i < c.length; i++) if (c[i].F0 >= r.Fref) { const t = (r.Fref - c[i - 1].F0) / (c[i].F0 - c[i - 1].F0 || 1); return c[i - 1].delta + t * (c[i].delta - c[i - 1].delta); } return 0; })();
+  const curveOrig = r.curve.filter((p) => p.F0 >= r.Fref).map((p) => ({ x: p.delta - d0o, y: p.F0 - r.Fref }));
+  const xMax = Math.max(...r.points.map((p) => p.delta)) * 1.3;
+  const clip = (arr) => arr.filter((p) => p.x <= xMax);
+  lineChart($('#calChart'), {
+    xLabel: `${design.calib.mode === 'tension' ? 'Extension' : 'Compression'} from first reading (${uL('len')})`, yLabel: `Added load (${uL('force')})`,
+    series: [
+      { x: clip(curveCal).map((p) => toD(p.x, 'len')), y: clip(curveCal).map((p) => toD(p.y, 'force')), color: C.s1, label: `Model, fitted E = ${fmt(r.E, 'mod')}` },
+      { x: clip(curveOrig).map((p) => toD(p.x, 'len')), y: clip(curveOrig).map((p) => toD(p.y, 'force')), color: C.muted, dash: true, label: `Model, E = ${fmt(r.E0, 'mod')}` },
+    ],
+    markers: r.points.map((p) => ({ x: toD(p.delta, 'len'), y: toD(p.F, 'force'), color: C.s2 })),
+    xMin: 0,
+  });
+}
+
+function applyCalib() {
+  const r = calibResult;
+  if (!r) return;
+  const base = design.material;
+  const m = { ...base, label: `${base.label.replace(/^Calibrated /, '')} (calibrated)`, E: Math.round(r.E) };
+  if (r.strength && !r.strength.error) {
+    const k = r.strength.sigma / base.sUlt;
+    m.sUlt = +r.strength.sigma.toFixed(1); m.sUltZ = +(base.sUltZ * k).toFixed(1);
+  }
+  m.notes = `Calibrated from a ${design.calib.mode} test on ${new Date().toLocaleDateString()} (E ×${r.alpha.toFixed(2)}${r.strength && !r.strength.error ? ', strength from the break load' : ''}). ${MATERIALS[design.materialName]?.notes ?? ''}`;
+  design.materialName = 'Custom';
+  design.material = m;
+  buildSidebar(); schedule(0);
+  toast('Material updated from the test');
+}
+
+// ------------------------------------------------------------------ 3D view
+const view3d = { active: false, viewer: null, mode: 'assembly' };
+function render3D() {
+  if (!res || res.error) return;
+  const cv = $('#canvas3d');
+  if (!view3d.viewer) view3d.viewer = createViewer(cv);
+  try {
+    const { ratio } = stressRatioAt(poseDelta());
+    const col = stressColor(Math.max(...ratio, 0));
+    const scene = buildScene(design, res, poseDelta(), { mode: view3d.mode, stressColor: col });
+    view3d.viewer.setScene(scene);
+    $('#v3dMsg').textContent = `Pose: ${pose.mode === 'custom' ? 'slider' : pose.mode} · wheel ${fmt(res.poseAt(poseDelta()).zW, 'len', 1)} from CAD. Spring colour = highest stress ÷ allowable. Drag to orbit, shift-drag to pan, scroll to zoom, double-click to reset.`;
+  } catch (e) { $('#v3dMsg').textContent = '3D view unavailable: ' + e.message; }
+}
+
+// ------------------------------------------------------------------ report / data exports
+function doReport() {
+  if (!res || res.error) { toast('Fix the design errors first'); return; }
+  const sd = res.staticDesign;
+  let view = null;
+  try {
+    if (!view3d.viewer) { view3d.viewer = createViewer($('#canvas3d')); }
+    const prevMode = view3d.mode;
+    view3d.mode = 'assembly';
+    setTab('3d'); render3D();
+    view = $('#canvas3d').toDataURL('image/png');
+    view3d.mode = prevMode;
+  } catch { view = null; }
+  setTab('design');
+  const charts = [['Spring force vs compression', '#ch1'], ['Wheel load vs wheel travel', '#ch2'], ['Peak stress vs wheel travel', '#ch3'], ['Motion ratio vs wheel travel', '#ch4']].map(([title, id]) => ({ title, html: $(id).innerHTML }));
+  $('#report').innerHTML = reportHTML(design, res, {
+    sideStatic: sideViewSVG(sd?.delta ?? res.dMin, { forPrint: true }),
+    sideBump: sideViewSVG(res.dUsable, { forPrint: true }),
+    charts, calcHtml: $('#calc').innerHTML, view3d: view,
+  });
+  setTimeout(() => window.print(), 100);
+}
+
 // ------------------------------------------------------------------ help
 function renderHelp() {
   $('#help').innerHTML = `
 <h2>Workflow</h2>
 <ol>
-<li><b>Weigh the car</b> with the battery, motors, board and shell, and enter the mass. Set the front/rear split if the car is not balanced.</li>
-<li><b>Pick a shape</b> or run the <b>Explorer</b>. It tries several hundred shapes, keeps the ones that fit and won't creep, ranks them, and re-checks the leaders with the full large-deflection solver.</li>
-<li>Press <b>Fit free length to ride height</b>. This sets the free (unloaded) pin distance so the car sits at the CAD ride height under its own weight.</li>
-<li>Look at the side view at <b>Static</b> and <b>Bump</b>. The spring is coloured by stress divided by the allowable. Read the checks list.</li>
-<li><b>Export the DXF</b> (Export menu) and import it into an Onshape or SolidWorks sketch. Extrude the <code>PROFILE</code> layer to the spring width (default 9.6 mm, for a 10 mm clevis).</li>
-<li>Print it <b>flat</b>, test it with known weights, and compare with the force curve. In a later version you will be able to enter test data to calibrate E.</li>
+<li><b>Set the car mass</b> with the slider once you have weighed the complete car (battery, motors, board, chassis, bogies, wheels, shell). Set the front/rear split if it is not balanced.</li>
+<li><b>Place the tabs.</b> Run the <b>Mount optimizer</b> to search for better chassis and bogie tab positions, or drag the pins in the side view. Tab position sets the motion ratio and the <i>bump capacity</i>, which matter more than the spring itself.</li>
+<li><b>Pick a spring</b> or run the <b>Explorer</b>, then press <b>Fit free length to ride height</b> so the car sits at the CAD ride height under its own weight.</li>
+<li>Check the side view at <b>Static</b> and <b>Bump stop</b>, and the 3D view. The spring is coloured by stress divided by the allowable. Read the checks list. If a bump stop is needed, add a printed block that stops the bogie at the height shown.</li>
+<li><b>Export</b> the DXF (to edit in CAD) or the STL (to print directly), and use the PDF report or CSV for your biweekly reports. Model bend radii as the <b>inner edge</b> fillet, the same convention the tool uses.</li>
+<li><b>Calibrate:</b> print the spring flat, run a hanging-weight test, and enter the readings on the Calibrate tab. That replaces the textbook PLA stiffness (and, with a break load, the strength) with your printer's real values.</li>
 </ol>
+<h2>Paper-clip pins</h2>
+<p>Each pin is a straightened paper clip, checked as a beam spanning the clevis from tab centre to tab centre, with the spring eye load spread over the spring width. Measure your clip wire with calipers: standard clips are about 0.8–0.9 mm, jumbo clips about 1.2 mm. Bending strength goes with d³, so a jumbo clip is about 2.4× stronger. Size holes at wire + 0.3 mm. The CAD tab holes are 1.5 mm, which is loose on a 0.9 mm clip.</p>
 <h2>What the model does</h2>
-<p>The spring is a planar beam pinned at both eyes, so it can only carry force along the line between its pins (a two-force member). It is solved with a 2D co-rotational Euler–Bernoulli beam finite-element model under displacement control, so large deflections, stiffening and snap-through are captured. Stresses in the bends use Winkler curved-beam theory, which is what makes a tight bend radius dangerous. The bogie is a rigid swing arm about its hinge. Wheel load comes from virtual work: F_spring·dL = F_wheel·dz.</p>
-<p>The test suite checks the solver against closed-form results: a V-spring (Castigliano), a semicircular ring, a clamped diamond, Winkler factors from Shigley, and a finite-difference check of the stiffness matrix.</p>
+<p>The spring is a planar beam pinned at both eyes, so it can only carry force along the line between its pins (a two-force member). It is solved with a 2D co-rotational Euler–Bernoulli beam finite-element model under displacement control, so large deflections, stiffening and snap-through are captured. Stresses in the bends use Winkler curved-beam theory. The bogie is a rigid swing arm about its hinge. Wheel load comes from virtual work: F_spring·dL = F_wheel·dz. Bump travel ends at the first hard contact (motor mount or a tab against the deck, a chassis tab against the bogie), at the over-centre point, or where the spring reaches its stress limit (the tool assumes you fit a bump stop there).</p>
+<p>The mount optimizer sweeps both pins over a grid. It sizes an ideal linear spring for each layout to compare motion ratio, over-centre margin and bump capacity, then designs a real spring for the best layouts. Calibration fits E exactly, because every force in the model scales with E at a fixed displacement, even at large deflection. The STL is built from the same beam model as a watertight solid.</p>
+<p>The test suite checks the solver against closed-form results (Castigliano V-spring, semicircular ring, clamped diamond, Shigley's Winkler factors, a finite-difference tangent check), checks that the STL solids are watertight, and checks that calibration recovers a known E.</p>
 <h2>Assumptions & limits</h2>
 <ul>
-<li>Material values are typical numbers for printed PLA/PETG, not measured values for your filament or printer. Calibrate them with a hanging-weight test before trusting absolute numbers.</li>
+<li>Material values are typical numbers for printed PLA/PETG until you calibrate them.</li>
 <li>Creep and fatigue are handled with simple allowable fractions of strength. They are not modelled over time.</li>
-<li>The model is in-plane only. Out-of-plane twisting is flagged by the width/thickness ratio but not computed.</li>
+<li>The model is in-plane only. Out-of-plane twisting is flagged by the width/thickness ratio.</li>
 <li>The eyes are treated as rigid points at the pin centres. Pin friction and slop are ignored.</li>
-<li>Clearance checks use simplified keep-out planes (deck underside, bogie top, tub wall), not the full CAD model.</li>
+<li>Clearance checks use simplified keep-out planes (deck underside, bogie top, tub wall). Tab-to-tab clashes are checked in the mount optimizer.</li>
 <li>The wheel load is vertical at the kingpin x position. Driving and braking forces are ignored.</li>
 </ul>
 <h2>Why V1 cracked</h2>
-<p>Load the <b>V1 spring (as printed)</b> preset. It is a 2 mm beam with a centreline bend radius of about 1.6 mm, so the inside of the bend is almost a sharp notch (Kᵢ ≈ 1.4–1.5). Its free pin distance is 47.2 mm, but the pins are only 41.0 mm apart at the CAD pose, so installing it at that pose squeezes it about 6 mm before the car's weight is even on it. With the car's weight on top, the bend sits above the PLA creep and peak allowables. It is also soft enough that the car sinks most of the way to the over-centre point.</p>`;
+<p>Load the <b>V1 spring (as printed)</b> preset. It is a 2 mm beam with an R.063 (1.6 mm) inner bend radius, so the stress inside the bend is raised by about 1.3× (Winkler). Its free pin distance is 47.2 mm, but the pins are only 41.0 mm apart at the CAD pose, so installing it at that pose squeezes it about 6 mm before the car's weight is even on it. With the weight on top, the bend is above both the PLA creep and peak allowables. It is also soft enough that the car sinks most of the way to the over-centre point.</p>`;
 }
 
 // ------------------------------------------------------------------ misc UI
 function setTab(t) {
   document.querySelectorAll('.tabs button').forEach((b) => b.classList.toggle('on', b.dataset.tab === t));
   document.querySelectorAll('.tab').forEach((s) => s.classList.toggle('on', s.id === 'tab-' + t));
+  view3d.active = t === '3d';
+  if (view3d.active) requestAnimationFrame(render3D);
+  if (t === 'mounts') renderMountsForm();
+  if (t === 'calib') renderCalibForm();
 }
 
 function toast(msg) {
@@ -747,6 +1015,16 @@ function doExport(kind) {
   if (!res || res.error) { toast('Fix the design errors first'); return; }
   if (kind === 'dxf') download(fileBase() + '.dxf', toDXF(design.spring, res.built), 'application/dxf');
   if (kind === 'svg') download(fileBase() + '.svg', toSVG(design.spring, res.built, { title: fileBase() }), 'image/svg+xml');
+  if (kind === 'csv') download(fileBase() + '.csv', toCSV(design, res), 'text/csv');
+  if (kind === 'report') doReport();
+  if (kind === 'stl') {
+    try {
+      const m = springSolid(design.spring, res.built);
+      const st = meshStats(m);
+      download(fileBase() + '.stl', toBinarySTL(m, fileBase()), 'model/stl');
+      toast(st.nonManifoldEdges ? `STL saved, but it has ${st.nonManifoldEdges} open edges` : `STL saved: watertight, ${(st.volume / 1000).toFixed(2)} cm³`);
+    } catch (e) { toast('STL export failed: ' + e.message); }
+  }
 }
 
 function wire() {
@@ -754,7 +1032,7 @@ function wire() {
     units = b.dataset.units;
     document.querySelectorAll('[data-units]').forEach((x) => x.classList.toggle('on', x === b));
     try { localStorage.setItem('rcspring.units', units); } catch { /* ignore */ }
-    buildSidebar(); renderAll(); renderExplorer();
+    buildSidebar(); renderAll(); renderExplorer(); renderMounts(); renderMountsForm(); renderCalib();
   }));
   $('#preset').addEventListener('change', (e) => {
     const v = e.target.value;
@@ -775,14 +1053,46 @@ function wire() {
     e.target.value = '';
   });
   document.querySelectorAll('.tabs button').forEach((b) => b.addEventListener('click', () => setTab(b.dataset.tab)));
-  document.querySelectorAll('#posebtns button').forEach((b) => b.addEventListener('click', () => { pose.mode = b.dataset.pose; renderPose(); }));
+  document.querySelectorAll('[data-pose]').forEach((b) => b.addEventListener('click', () => { pose.mode = b.dataset.pose; if (res && !res.error) renderPose(); }));
   $('#poseSlider').addEventListener('input', (e) => {
     if (!res || res.error) return;
     pose.mode = 'custom'; pose.frac = +e.target.value / 1000;
-    document.querySelectorAll('#posebtns button').forEach((b) => b.classList.remove('on'));
+    document.querySelectorAll('[data-pose]').forEach((b) => b.classList.remove('on'));
     drawSideView(poseDelta());
+    if (view3d.active) render3D();
   });
   $('#runExplore').addEventListener('click', doExplore);
+  $('#runMounts').addEventListener('click', doMounts);
+  $('#mTable').addEventListener('click', (e) => { const b = e.target.closest('[data-apply]'); if (b) applyMount(+b.dataset.apply); });
+  $('#mountForm').addEventListener('input', (e) => {
+    const t = e.target.closest('[data-range]');
+    if (!t) return;
+    const v = parseFloat(t.value);
+    if (Number.isFinite(v)) { design.mountRanges[t.dataset.range][+t.dataset.i] = fromD(v, 'len'); save(); }
+  });
+  for (const [id, key, numeric] of [['#calMode', 'mode', false], ['#calHanger', 'hangerG', true], ['#calBreak', 'breakG', true], ['#calRows', 'text', false]]) {
+    $(id).addEventListener('input', (e) => { design.calib[key] = numeric ? (e.target.value === '' ? null : +e.target.value) : e.target.value; save(); });
+  }
+  $('#calRun').addEventListener('click', doCalibrate);
+  $('#calOut').addEventListener('click', (e) => { if (e.target.id === 'calApply') applyCalib(); });
+  $('#calExample').addEventListener('click', () => {
+    try {
+      const ex = exampleReadings(design, { mode: design.calib.mode });
+      design.calib.text = ex.text; design.calib.hangerG = ex.hangerG;
+      renderCalibForm(); save();
+      toast('Example readings generated for this spring with E at 85% of nominal');
+    } catch (e) { toast(e.message); }
+  });
+  document.querySelectorAll('[data-v3d]').forEach((b) => b.addEventListener('click', () => {
+    if (b.dataset.v3d === 'reset') { view3d.viewer?.reset(); return; }
+    if (b.dataset.v3d === 'stl') { doExport('stl'); return; }
+    view3d.mode = b.dataset.v3d;
+    document.querySelectorAll('[data-v3d=assembly],[data-v3d=spring]').forEach((x) => x.classList.toggle('on', x === b));
+    render3D();
+  }));
+  window.addEventListener('resize', () => { if (view3d.active) view3d.viewer?.render(); });
+  window.addEventListener('afterprint', () => { $('#report').innerHTML = ''; });
+  wirePinDrag();
   $('#exTable').addEventListener('click', (e) => { const b = e.target.closest('[data-load]'); if (b) loadCandidate(+b.dataset.load); });
   matchMedia('(prefers-color-scheme: dark)').addEventListener?.('change', () => res && !res.error && renderCharts());
 }

@@ -10,7 +10,7 @@ function check(name, got, want, tol) {
 }
 
 const E = 3000;
-const base = { h: 2, w: 10, R: 0, taper: false, eyeOD: 4.5, hole: 1.7 };
+const base = { h: 2, w: 10, R: 0, Rref: 'center', taper: false, eyeOD: 4.5, hole: 1.7 };
 
 // 1. Sharp symmetric V vs Castigliano: k = 3EI / (d^2 (L1+L2))
 {
@@ -93,6 +93,49 @@ for (const t of ['v', 'zigzag', 'meander', 'arc', 'diamond', 'custom']) {
   const ok = Number.isFinite(lin.k) && lin.k > 0 && !p.some((q) => q.failed);
   console.log(`${ok ? 'PASS' : 'FAIL'}  shape ${t}: k=${lin.k.toFixed(3)} N/mm, elems=${b.mesh.elems.length}, F(5mm)=${p.at(-1).F?.toFixed(2)} N ${b.warnings.join('; ')}`);
   if (!ok) fails++;
+}
+
+// 7. Watertight solids for STL export
+{
+  const { profileMesh, extrude, meshStats, profileArea } = await import('../src/js/solid.js');
+  for (const t of ['v', 'zigzag', 'meander', 'arc', 'diamond', 'custom']) {
+    for (const taper of [false, true]) {
+      const sp = { ...base, Rref: 'inner', R: 2, h: 2, hMin: 1.2, taper, eyeOD: 5, hole: 1.2, w: 9.6, type: t, params: defaultShapeParams(t) };
+      const b = buildSpring(sp);
+      try {
+        const prof = profileMesh(sp, b);
+        const m = extrude(prof, sp.w);
+        const st = meshStats(m);
+        const want = profileArea(prof) * sp.w;
+        const ok = st.nonManifoldEdges === 0 && Math.abs(st.volume - want) < 1e-6 * want && st.volume > 0;
+        console.log(`${ok ? 'PASS' : 'FAIL'}  solid ${t}${taper ? ' tapered' : ''}: ${st.triangles} tris, open edges ${st.nonManifoldEdges}, volume ${st.volume.toFixed(1)} mm³`);
+        if (!ok) fails++;
+      } catch (e) { console.log(`FAIL  solid ${t}: ${e.message}`); fails++; }
+    }
+  }
+}
+
+// 8. Calibration recovers E from synthetic hanging-weight data (large deflection, hanger mass)
+{
+  const { calibrate } = await import('../src/js/calibrate.js');
+  const { G } = await import('../src/js/analysis.js');
+  const sp = { ...base, Rref: 'inner', R: 2, h: 1.6, w: 9.6, eyeOD: 5, hole: 1.2, type: 'v', params: { Lc: 43, d: 25, a: 0.8 } };
+  const Etrue = 2300;
+  for (const mode of ['tension', 'compression']) {
+    const m = new SpringModel(buildSpring(sp).mesh, Etrue);
+    const dir = mode === 'tension' ? -1 : 1;
+    const path = m.path(Array.from({ length: 60 }, (_, i) => (dir * 12 * (i + 1)) / 60));
+    const d = [0, ...path.map((p) => Math.abs(p.delta))], F = [0, ...path.map((p) => Math.abs(p.F))];
+    const dAt = (f) => { for (let i = 1; i < F.length; i++) if (F[i] >= f) return d[i - 1] + ((f - F[i - 1]) / (F[i] - F[i - 1])) * (d[i] - d[i - 1]); };
+    const hanger = 12, L0 = 43;
+    const rows = [0, 50, 100, 150, 200].map((g) => {
+      const dd = dAt(((g + hanger) / 1000) * G);
+      return `${g}, ${(mode === 'tension' ? L0 + dd : L0 - dd).toFixed(3)}`;
+    }).join('\n');
+    const design = { spring: sp, material: { E: 3000 } };
+    const r = calibrate(design, { mode, text: rows, hangerG: hanger });
+    check(`calibration (${mode}) recovers E`, r.E, Etrue, 0.02);
+  }
 }
 
 console.log(fails ? `\n${fails} FAILED` : '\nall passed');
