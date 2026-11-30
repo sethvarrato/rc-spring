@@ -141,19 +141,27 @@ export function analyze(design, { nSteps = 36 } = {}) {
   }
   if (res.stressLimit) res.stressLimit = { ...res.stressLimit, ...poseAt(res.stressLimit.delta) };
   if (res.contactAt) res.contactAt = { ...res.contactAt, ...poseAt(res.contactAt.delta) };
-  // bump capacity: the most wheel load the springs can ever push back with (falling-rate geometry)
+  // usable bump = geometric limit, or earlier if the stress limit / self-contact comes first.
+  // The tool assumes a bump stop is fitted there, so fit/clearance/pin checks use this pose.
+  res.dUsable = Math.min(dReach, res.stressLimit?.delta ?? Infinity, res.contactAt?.delta ?? Infinity);
+  res.usable = poseAt(res.dUsable);
+  res.zUsable = res.usable.zW;
+  res.needsStop = res.dUsable < dReach - 1e-6;
+  if (sd) res.sag = (sd.zW - res.zDroop) / (res.zUsable - res.zDroop);
+  // bump capacity: the most wheel load the springs push back with before the stop
   let pk = null;
-  for (const p of curve) if (Number.isFinite(p.Fw) && (!pk || p.Fw > pk.Fw)) pk = p;
+  for (const p of curve) if (p.delta <= res.dUsable + 1e-9 && Number.isFinite(p.Fw) && (!pk || p.Fw > pk.Fw)) pk = p;
+  if (!pk || res.usable.Fw > pk.Fw) pk = res.usable;
   res.peakWheel = pk;
   res.bumpCapacity = pk ? pk.Fw / loads.design : NaN;
-  // usable bump = geometric limit, or earlier if the stress limit / self-contact comes first
-  res.zUsable = Math.min(res.zBump, res.stressLimit?.zW ?? Infinity, res.contactAt?.zW ?? Infinity);
-  if (sd) res.sag = (sd.zW - res.zDroop) / (res.zUsable - res.zDroop);
 
   // clearance to chassis/bogie at static and bump
   res.clearStatic = sd ? clearance(design, res, sd.delta) : null;
-  res.clearBump = clearance(design, res, dReach);
+  res.clearBump = clearance(design, res, res.dUsable);
   res.clearCad = res.deltaCad > 0 ? clearance(design, res, res.deltaCad) : null;
+
+  // paper-clip pin: simply supported across the clevis, eye load spread over the spring width
+  res.pin = pinCheck(design, res);
 
   // energy hand calc
   res.energy = energyCheck(design, res);
@@ -211,6 +219,21 @@ function clearance(design, res, delta) {
   return best;
 }
 
+export function pinCheck(design, res) {
+  const S = design.susp, sp = design.spring;
+  const Fmax = Math.max(...res.pathAll.filter((p) => p.delta <= res.dUsable + 1e-9).map((p) => p.F ?? 0), res.usable?.F ?? 0, 0);
+  const span = S.clevisGap + S.tabThick; // tab centre to tab centre
+  const M = (Fmax / 4) * (span - Math.min(sp.w, S.clevisGap) / 2);
+  const d = S.pinDia;
+  const sigma = (32 * M) / (Math.PI * d ** 3);
+  const Fs = res.staticDesign?.F ?? 0;
+  return {
+    Fmax, span, M, sigma, sf: S.pinYield / sigma,
+    bearingEye: Fmax / (d * sp.w), bearingTab: Fmax / (2 * d * S.tabThick), bearingStatic: Fs / (d * sp.w),
+    slopEye: sp.hole - d, slopTab: S.tabHole - d,
+  };
+}
+
 // Energy needed for the wheel travel vs what the material can store.
 export function energyCheck(design, res) {
   const { allow, loads } = res;
@@ -235,12 +258,19 @@ function buildFlags(design, res) {
   const f = res.flags;
   const { allow, kin } = res;
   if (kin.thetaBumpGeom() > kin.thToggle - 0.02) {
-    f.push({ level: 'warn', msg: `Over-centre: at ${kin.zW(kin.thToggle).toFixed(1)} mm of wheel travel the spring line passes through the hinge (motion ratio drops to 0), before the bogie reaches the deck (${kin.zW(kin.thetaBumpGeom()).toFixed(1)} mm). The suspension gets softer as it compresses (falling rate). Add a bump stop below this point, or move the chassis pin so the spring stays more upright.` });
+    f.push({ level: 'warn', msg: `Over-centre: at ${kin.zW(kin.thToggle).toFixed(1)} mm of wheel travel the spring line passes through the hinge (motion ratio drops to 0), before the first hard contact (${kin.bumpWhat()}, at ${kin.zW(kin.thetaBumpGeom()).toFixed(1)} mm). The suspension gets softer as it compresses (falling rate). Add a bump stop below this point, or move the chassis pin so the spring stays more upright.` });
   }
   const sp = design.spring, S = design.susp;
   const sd = res.staticDesign;
   if (sp.w > S.clevisGap - 0.2) f.push({ level: 'bad', msg: `Spring width ${sp.w.toFixed(2)} mm does not fit the ${S.clevisGap} mm clevis with clearance (use ≤ ${(S.clevisGap - 0.3).toFixed(1)} mm).` });
-  if (sp.hole < S.pinDia + 0.1) f.push({ level: 'warn', msg: `Eye hole ${sp.hole} mm is tight on the ${S.pinDia} mm pin. Printed holes come out undersize, so allow about +0.2 mm.` });
+  if (sp.hole < S.pinDia + 0.1) f.push({ level: 'warn', msg: `Eye hole ${sp.hole} mm is tight on the ${S.pinDia} mm paper-clip pin. Printed holes come out undersize, so allow about +0.2–0.3 mm.` });
+  if (sp.hole > S.pinDia + 0.6) f.push({ level: 'warn', msg: `Eye hole ${sp.hole} mm is ${(sp.hole - S.pinDia).toFixed(1)} mm bigger than the ${S.pinDia} mm pin, so the suspension will rattle. About pin + 0.3 mm is enough.` });
+  if (S.tabHole > S.pinDia + 0.6) f.push({ level: 'info', msg: `The chassis/bogie tab holes (${S.tabHole} mm in CAD) are loose on a ${S.pinDia} mm paper clip. About ${(S.pinDia + 0.3).toFixed(1)} mm would remove slop. A slightly tight hole also stops the pin walking out.` });
+  if (res.pin) {
+    const pc = res.pin;
+    if (pc.sf < 1) f.push({ level: 'bad', msg: `The paper-clip pin bends permanently at the bump stop: bending stress ${pc.sigma.toFixed(0)} MPa vs about ${S.pinYield} MPa yield (force ${pc.Fmax.toFixed(1)} N across a ${pc.span.toFixed(0)} mm span). Use a jumbo clip, two wires side by side, a thinner clevis span, or a softer spring.` });
+    else if (pc.sf < 1.5) f.push({ level: 'warn', msg: `The paper-clip pin is close to yielding at full bump (${pc.sigma.toFixed(0)} MPa vs ${S.pinYield} MPa, safety factor ${pc.sf.toFixed(2)}).` });
+  }
   if (sp.eyeOD - sp.hole < 2 * 0.8) f.push({ level: 'warn', msg: 'The eye wall is thinner than 2 perimeters (0.8 mm per side).' });
   const hmin = sp.taper ? Math.min(sp.hMin ?? 1.2, sp.h) : sp.h;
   if (hmin < 0.8) f.push({ level: 'bad', msg: `The thinnest section (${hmin} mm) is below 2 perimeters with a 0.4 mm nozzle.` });
@@ -260,11 +290,11 @@ function buildFlags(design, res) {
     if (Math.abs(res.rideOffset - (design.car.targetRide ?? 0)) > 3) f.push({ level: 'warn', msg: `The car sits ${Math.abs(res.rideOffset).toFixed(1)} mm ${res.rideOffset > 0 ? 'lower' : 'higher'} than the CAD pose. Use "Fit free length" to correct this.` });
   }
   if (Number.isFinite(res.bumpCapacity) && res.bumpCapacity < 2 && sd && !sd.bottomed) {
-    f.push({ level: 'warn', msg: `Low bump capacity: the wheel load peaks at only ${res.bumpCapacity.toFixed(2)}× the static corner weight, at ${res.peakWheel.zW.toFixed(1)} mm of travel. Past that point the falling motion ratio wins, and any hit above about ${res.bumpCapacity.toFixed(1)} g drives the bogie to the stop however strong the spring is. Moving the chassis pin so the spring is closer to perpendicular to the bogie arm fixes this; a stiffer spring alone does not.` });
+    f.push({ level: 'warn', msg: `Low bump capacity: the wheel load peaks at only ${res.bumpCapacity.toFixed(2)}× the static corner weight, at ${res.peakWheel.zW.toFixed(1)} mm of travel. Past that point the falling motion ratio wins, and any hit above about ${res.bumpCapacity.toFixed(1)} g drives the bogie to the stop however strong the spring is. Moving the spring tabs fixes this (see the Mount optimizer tab); a stiffer spring alone does not.` });
   }
   if (res.stressLimit && res.stressLimit.zW < res.zBump - 0.5) f.push({ level: 'warn', msg: `Peak stress reaches the allowable at ${res.stressLimit.zW.toFixed(1)} mm of wheel travel from the CAD pose, before the bump stop (${res.zBump.toFixed(1)} mm). Add a physical bump stop at about that height, or soften the spring.` });
   if (res.contactAt) f.push({ level: 'warn', msg: `Parts of the spring touch each other at ${res.contactAt.zW.toFixed(1)} mm of wheel travel.` });
-  for (const [k, c] of [['static', res.clearStatic], ['bump', res.clearBump]]) {
+  for (const [k, c] of [['static', res.clearStatic], [res.needsStop ? 'the bump stop' : 'full bump', res.clearBump]]) {
     if (c && c.gap < 0) f.push({ level: 'bad', msg: `At ${k} the spring hits the ${c.what} (overlap ${(-c.gap).toFixed(1)} mm).` });
     else if (c && c.gap < 1) f.push({ level: 'warn', msg: `At ${k}, clearance to the ${c.what} is only ${c.gap.toFixed(1)} mm.` });
   }

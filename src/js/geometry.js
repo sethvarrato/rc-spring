@@ -18,7 +18,10 @@ export const DEFAULT_SUSPENSION = {
   bumpOverride: null,            // optional max bump wheel travel from CAD pose (mm)
   droopStop: null,               // optional max droop wheel travel from CAD pose (mm, positive number)
   clevisGap: 10.0,               // width of the clevis slot the spring sits in (mm)
-  pinDia: 1.5,                   // pin hole in chassis/bogie tabs (mm)
+  pinDia: 0.9,                   // pin = straightened paper clip wire (measure yours; standard ≈0.9, jumbo ≈1.2)
+  pinYield: 450,                 // yield strength of paper-clip steel wire (MPa, typical drawn low-carbon steel)
+  tabThick: 5.0,                 // thickness of each clevis tab (mm, from CAD)
+  tabHole: 1.5,                  // pin hole in the printed tabs (mm, from CAD)
   flip: false,                   // spring bulges toward the wheel instead of toward the hinge
 };
 
@@ -42,13 +45,30 @@ export function makeKinematics(S) {
   const motionRatio = (th) => Math.abs(dL(th)) / Math.abs(dzW(th));
 
   // theta at which the bump point reaches the deck
-  const thetaBumpGeom = () => {
-    const r = Math.hypot(S.bumpPt.x, S.bumpPt.z);
-    const ph = Math.atan2(S.bumpPt.z, S.bumpPt.x);
-    const target = S.deckZ / r;
-    if (target >= 1) return Math.PI / 2 - ph;
-    return Math.asin(target) - ph;
+  // Geometric bump limit: first contact of (a) the highest bogie feature or a bogie spring
+  // tab with the deck, or (b) a chassis spring tab with the top of the bogie plate.
+  const bumpContacts = () => {
+    const out = [];
+    const rise = (p, what) => {
+      const t = solveMonotone((th) => rot(p, th).z - S.deckZ, 0, 1.5, 150);
+      if (t != null) out.push({ theta: t, what });
+    };
+    rise(S.bumpPt, 'steering-motor mount reaches the deck');
+    const tabTop = S.A0.z + (S.tabAbovePin ?? 5);
+    rise({ x: S.A0.x - 5, z: tabTop }, 'bogie spring tab reaches the deck');
+    rise({ x: S.A0.x + 5, z: tabTop }, 'bogie spring tab reaches the deck');
+    for (const dx of [-5, 5]) {
+      const q = { x: S.C.x + dx, z: S.C.z - (S.tabBelowPin ?? 5) };
+      if (q.x < -5 || q.x > 87) continue;
+      const t = solveMonotone((th) => rot(q, -th).z - S.bogieTopZ, 0, 1.5, 150);
+      if (t != null) out.push({ theta: t, what: 'chassis spring tab hits the bogie plate' });
+    }
+    out.sort((a, b) => a.theta - b.theta);
+    return out;
   };
+  const contacts = bumpContacts();
+  const thetaBumpGeom = () => (contacts.length ? contacts[0].theta : 1.5);
+  const bumpWhat = () => (contacts.length ? contacts[0].what : 'none');
   const thetaForWheel = (dz) => solveMonotone((t) => zW(t) - dz, -1.2, 1.2);
   // Over-centre ("toggle") angle: the spring line passes through the hinge and the
   // pin distance stops shrinking. Beyond it the spring can no longer resist bump.
@@ -66,7 +86,7 @@ export function makeKinematics(S) {
   };
   const thetaDroopStop = () => (S.droopStop != null && Number.isFinite(S.droopStop) ? thetaForWheel(-Math.abs(S.droopStop)) : null);
 
-  return { A, L, dL, W, zW, dzW, motionRatio, thetaBump, thetaBumpGeom, thetaDroopStop, thetaForWheel, thetaForChord, thToggle, S };
+  return { A, L, dL, W, zW, dzW, motionRatio, thetaBump, thetaBumpGeom, bumpWhat, contacts, thetaDroopStop, thetaForWheel, thetaForChord, thToggle, S };
 }
 
 // Bisection on [a,b] after a coarse scan (f must cross zero once in the range).

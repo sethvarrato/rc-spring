@@ -34,6 +34,9 @@
         <div class="menu-list" id="exportMenu" hidden>
           <button type="button" data-export="dxf">DXF profile (for CAD sketch)</button>
           <button type="button" data-export="svg">SVG profile (1:1)</button>
+          <button type="button" data-export="stl">STL spring (print-ready, mm)</button>
+          <button type="button" data-export="report">Report (print / save as PDF)</button>
+          <button type="button" data-export="csv">Data (CSV)</button>
           <button type="button" data-export="json">Save design (.json)</button>
           <button type="button" data-export="load">Load design (.json)…</button>
           <button type="button" data-export="link">Copy share link</button>
@@ -50,6 +53,9 @@
       <nav class="tabs" role="tablist">
         <button role="tab" data-tab="design" class="on">Designer</button>
         <button role="tab" data-tab="explore">Explorer</button>
+        <button role="tab" data-tab="mounts">Mount optimizer</button>
+        <button role="tab" data-tab="3d">3D view</button>
+        <button role="tab" data-tab="calib">Calibrate</button>
         <button role="tab" data-tab="calc">Hand calcs</button>
         <button role="tab" data-tab="help">How it works</button>
       </nav>
@@ -64,8 +70,8 @@
                 <button type="button" data-pose="droop">Droop</button>
                 <button type="button" data-pose="static" class="on">Static</button>
                 <button type="button" data-pose="cad">CAD pose</button>
-                <button type="button" data-pose="limit">Stress limit</button>
-                <button type="button" data-pose="bump">Bump</button>
+                <button type="button" data-pose="stop">Bump stop</button>
+                <button type="button" data-pose="bump">Full travel</button>
               </div>
             </div>
             <div id="sideview" class="sideview"></div>
@@ -113,6 +119,67 @@
         </div>
       </section>
 
+      <section id="tab-mounts" class="tab">
+        <div class="card">
+          <h2>Mount optimizer: where should the spring tabs go?</h2>
+          <p class="muted">Moves the chassis tab and the bogie tab over the ranges below. Each layout is checked for room for a spring and for tab clashes through the travel, then scored on motion ratio, over-centre margin, bump travel and <b>bump capacity</b> (how hard a bump the springs can resist before the falling motion ratio wins). The best layouts each get a spring designed for them and re-checked with the full solver. Car mass, material, eye size and targets come from the sidebar. The first row is your current layout.</p>
+          <div class="exrow"><div id="mountForm"></div>
+            <div><button type="button" id="runMounts" class="primary">Search tab positions</button>
+            <progress id="mProgress" max="1" value="0" hidden></progress>
+            <p class="note">Takes about 10–30 s. Crosses on the sketches mark the CAD tab positions.</p></div>
+          </div>
+          <div id="mSummary" class="muted"></div>
+          <div class="tablewrap"><table id="mTable" class="extable"></table></div>
+        </div>
+      </section>
+
+      <section id="tab-3d" class="tab">
+        <div class="card">
+          <div class="card-h">
+            <h2>3D view</h2>
+            <div class="posebtns">
+              <button type="button" data-pose="droop">Droop</button>
+              <button type="button" data-pose="static">Static</button>
+              <button type="button" data-pose="stop">Bump stop</button>
+              <button type="button" data-pose="bump">Full travel</button>
+              <span class="sep"></span>
+              <button type="button" data-v3d="assembly" class="on">Assembly</button>
+              <button type="button" data-v3d="spring">Spring only</button>
+              <button type="button" data-v3d="reset">Reset view</button>
+              <button type="button" data-v3d="stl">Export STL</button>
+            </div>
+          </div>
+          <canvas id="canvas3d" class="canvas3d" aria-label="3D view of the suspension"></canvas>
+          <p id="v3dMsg" class="note"></p>
+        </div>
+      </section>
+
+      <section id="tab-calib" class="tab">
+        <div class="grid2">
+          <div class="card">
+            <h2>Calibrate from a weight test</h2>
+            <ol class="steps">
+              <li>Print the spring that is loaded in the Designer, <b>flat</b>, with the same settings you will use for the car.</li>
+              <li><b>Hanging (tension) test, easiest:</b> push a paper clip through one eye and tape or clamp it to a table edge so the spring hangs. Hang a small cup or bag from a clip through the lower eye.</li>
+              <li>Measure the pin-to-pin distance with calipers (any consistent reference works, e.g. outside of the clips). Add known masses (US coins: penny 2.5 g, nickel 5.0 g, quarter 5.67 g) and measure again each time.</li>
+              <li>Enter one line per reading: <code>added mass (g), distance (mm)</code>. The first line is the reference, normally 0 g with just the cup. Enter the cup's own mass as the hanger mass.</li>
+              <li>Optional: keep adding mass until it breaks, and enter that total added mass to estimate the printed strength.</li>
+            </ol>
+            <div class="field"><label for="calMode">Test</label><select id="calMode"><option value="tension">Hanging (tension)</option><option value="compression">Weights on top (compression)</option></select></div>
+            <div class="field"><label for="calHanger">Hanger / cup mass</label><div class="ctl"><input type="number" id="calHanger" step="any" min="0"><span class="u">g</span></div></div>
+            <label for="calRows" class="note">Readings</label>
+            <textarea id="calRows" spellcheck="false" placeholder="0, 43.02&#10;20, 43.55&#10;50, 44.31"></textarea>
+            <div class="field"><label for="calBreak">Added mass at break (optional)</label><div class="ctl"><input type="number" id="calBreak" step="any" min="0" placeholder="none"><span class="u">g</span></div></div>
+            <div class="btnrow"><button type="button" id="calRun">Fit material</button><button type="button" id="calExample" class="ghost">Fill example data</button></div>
+          </div>
+          <div class="card">
+            <h2>Result</h2>
+            <div id="calOut" class="muted">Enter readings and press Fit material.</div>
+            <div id="calChart"></div>
+          </div>
+        </div>
+      </section>
+
       <section id="tab-calc" class="tab">
         <div class="card calc" id="calc"></div>
       </section>
@@ -123,6 +190,7 @@
     </main>
   </div>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <div id="report" class="report"></div>
   <script type="module" src="src/js/app.js"></script>
 </body>
 </html>
